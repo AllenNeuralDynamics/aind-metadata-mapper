@@ -6,13 +6,12 @@ import os
 import shutil
 import sys
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urljoin
 
 from aind_data_schema.components.subjects import CalibrationObject
-from aind_data_schema.core.acquisition import Acquisition, AcquisitionSubjectDetails
+from aind_data_schema.core.acquisition import Acquisition
 from aind_data_schema.core.data_description import DataDescription
 from aind_data_schema.core.instrument import Instrument
 from aind_data_schema.core.metadata import Metadata, create_metadata_json
@@ -25,12 +24,14 @@ from aind_data_schema_models.data_name_patterns import DataLevel
 from pydantic import ValidationError
 
 from aind_metadata_mapper.base import MapperJobSettings
+from aind_metadata_mapper.constants import DATAVERSE_TABLES_ENDPOINT
 from aind_metadata_mapper.mapper_registry import registry
 from aind_metadata_mapper.models import JobSettings
+from aind_metadata_mapper.populate_acquisition import populate_acquisition
 from aind_metadata_mapper.utils import (
-    ensure_timezone,
     get_instrument,
     get_procedures,
+    get_project_name,
     get_subject,
     metadata_service_helper,
     normalize_utc_timezone,
@@ -189,6 +190,47 @@ class GatherMetadataJob:
         unique_investigators.sort(key=lambda x: x.get("name", ""))
         return unique_investigators
 
+    def resolve_project_name(self, subject_id: str) -> str:
+        """Return the project name for the data description, checked against Dataverse.
+
+        If the settings do not include a project_name, it is looked up by subject in the Dataverse
+        mice table. If they do, the provided name is used, and a warning is logged when Dataverse has
+        a different project assigned to the subject.
+
+        Parameters
+        ----------
+        subject_id : str
+            The subject to look up.
+
+        Returns
+        -------
+        str
+            The project name to use.
+
+        Raises
+        ------
+        ValueError
+            If no project_name was provided and none could be found in Dataverse.
+        """
+        provided = self.settings.data_description_settings.project_name
+        base_url = urljoin(self.settings.metadata_service_url, DATAVERSE_TABLES_ENDPOINT)
+        from_dataverse = get_project_name(subject_id, base_url=base_url)
+        if provided is None:
+            if from_dataverse is None:
+                raise ValueError(
+                    f"project_name was not provided and could not be found for subject {subject_id} in the "
+                    "Dataverse mice table (no project assigned, subject not in the table, or the lookup failed)."
+                )
+            logging.info(f"Using project_name '{from_dataverse}' from Dataverse for subject {subject_id}.")
+            return from_dataverse
+        if from_dataverse is not None and from_dataverse != provided:
+            logging.warning(
+                f"The project_name provided at upload ('{provided}') does not match the project assigned to "
+                f"subject {subject_id} in Dataverse ('{from_dataverse}'). Using the provided value, "
+                f"'{provided}'. In a future release this mismatch will raise an error instead of a warning."
+            )
+        return provided
+
     def build_data_description(self, acquisition_start_time: str, subject_id: str) -> dict:
         """Build data description metadata"""
         logging.info("Gathering data description metadata.")
@@ -202,6 +244,10 @@ class GatherMetadataJob:
         acquisition_start_time = normalize_utc_timezone(acquisition_start_time)  # remove when we're past Python 3.11
         creation_time = datetime.fromisoformat(acquisition_start_time)
         logging.info(f"Using acquisition start time: {creation_time}")
+
+        # Fill in or check the project name against Dataverse. get_funding and get_investigators read
+        # it from the settings, so write the resolved value back there.
+        self.settings.data_description_settings.project_name = self.resolve_project_name(subject_id)
 
         # Get funding information
         funding_source = self.get_funding()
@@ -345,6 +391,7 @@ class GatherMetadataJob:
                     mapper = mapper_cls()
                     mapper.run_job(job_settings)
                     logging.info(f"Ran mapper '{mapper_name}' for {input_filename} -> {output_filename}")
+                    self._backup_generated_file(output_filename)
                 except Exception as e:
                     logging.error(f"Error running mapper '{mapper_name}': {e}")
                     if self.settings.raise_if_mapper_errors:
@@ -476,11 +523,13 @@ class GatherMetadataJob:
             if instrument:
                 modality_abbreviations = [mod.abbreviation for mod in instrument.modalities]
                 instrument_suffix = "_".join(modality_abbreviations)
+                instrument_filename = f"instrument_{instrument_suffix}.json"
                 self._write_json_file(
-                    filename=f"instrument_{instrument_suffix}.json",
+                    filename=instrument_filename,
                     contents=instrument.model_dump(mode="json"),
                     output_dir=False,
                 )
+                self._backup_generated_file(instrument_filename)
 
     def get_instrument(self) -> Optional[dict]:
         """Get instrument metadata"""
@@ -580,6 +629,8 @@ class GatherMetadataJob:
             "quality_control",
             "model",
         ]
+        # Mapper inputs (e.g. fip.json) are consumed by _run_mappers_for_acquisition, so back them up too
+        core_patterns += [f"{mapper_name}.json" for mapper_name in registry.keys()]
 
         # Create backup directory
         backup_dir = os.path.join(self.settings.output_dir, "original_metadata", "uploaded_json")
@@ -606,6 +657,21 @@ class GatherMetadataJob:
             logging.info(f"Backed up {len(copied_files)} original metadata files to {backup_dir}")
         else:
             logging.debug("No original metadata files found to backup.")
+
+    def _backup_generated_file(self, filename: str) -> None:
+        """
+        Copy a file this job wrote into metadata_dir (a mapper's acquisition_<mapper>.json or a service-fetched
+        instrument_*.json) to original_metadata/generated_json so the inputs to the later merge are preserved.
+        """
+        # Generated files are written next to the uploaded ones, see _write_json_file(output_dir=False)
+        source_dir = self.settings.metadata_dir or self.settings.output_dir
+        backup_dir = os.path.join(self.settings.output_dir, "original_metadata", "generated_json")
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.copy2(os.path.join(source_dir, filename), os.path.join(backup_dir, filename))
+            logging.info(f"Backed up generated metadata file: {filename}")
+        except Exception as e:
+            logging.warning(f"Failed to back up generated metadata file {filename}: {e}")
 
     def _construct_metadata(self, core_metadata: Dict[str, Any]) -> Metadata:
         """
@@ -769,111 +835,7 @@ class GatherMetadataJob:
 
         return subject_id
 
-    @staticmethod
-    def _parse_weight_record(weight_record: Any) -> Optional[tuple[datetime, Any]]:
-        """Parse a usable Waterlog weight record."""
-        if not isinstance(weight_record, dict):
-            return None
-
-        weight_datetime_value = weight_record.get("weight_datetime")
-        weight = weight_record.get("weight")
-        if not isinstance(weight_datetime_value, str) or weight is None:
-            return None
-
-        try:
-            weight_datetime = ensure_timezone(datetime.fromisoformat(normalize_utc_timezone(weight_datetime_value)))
-        except ValueError:
-            return None
-        return weight_datetime, weight
-
-    @classmethod
-    def _find_nearest_weights(
-        cls,
-        weight_records: list[Any],
-        acquisition_start: datetime,
-    ) -> tuple[Optional[tuple[datetime, Any]], Optional[tuple[datetime, Any]]]:
-        """Return the nearest records at or before and after acquisition start."""
-        pre_weight_record = None
-        post_weight_record = None
-        for weight_record in weight_records:
-            parsed_record = cls._parse_weight_record(weight_record)
-            if parsed_record is None:
-                continue
-
-            weight_datetime, _ = parsed_record
-            if weight_datetime <= acquisition_start:
-                if pre_weight_record is None or weight_datetime > pre_weight_record[0]:
-                    pre_weight_record = parsed_record
-            elif weight_datetime > acquisition_start:
-                if post_weight_record is None or weight_datetime < post_weight_record[0]:
-                    post_weight_record = parsed_record
-        return pre_weight_record, post_weight_record
-
-    def add_subject_weights(
-        self,
-        subject: Optional[dict],
-        acquisition: Optional[dict],
-        subject_id: str,
-    ) -> Optional[dict]:
-        """Add the nearest same-day weights at or before and after acquisition start."""
-        subject_details = (subject or {}).get("subject_details")
-        if (
-            not acquisition
-            or not isinstance(subject_details, dict)
-            or subject_details.get("object_type") != "Mouse subject"
-        ):
-            return subject
-
-        acquisition_start_value = acquisition.get("acquisition_start_time")
-        if not acquisition_start_value:
-            return subject
-        acquisition_start_naive = datetime.fromisoformat(normalize_utc_timezone(acquisition_start_value))
-        acquisition_start = ensure_timezone(acquisition_start_naive)
-
-        acquisition_datetime = acquisition_start_naive.replace(tzinfo=None).isoformat(timespec="seconds")
-        weight_records_url = urljoin(
-            self.settings.metadata_service_url,
-            f"/api/v2/dataverse/mouse_weight_records/{subject_id}",
-        )
-        weight_records_url = f"{weight_records_url}?{urlencode({'acquisition_datetime': acquisition_datetime})}"
-        weight_records = metadata_service_helper(weight_records_url)
-
-        pre_weight_record, post_weight_record = self._find_nearest_weights(
-            weight_records if isinstance(weight_records, list) else [], acquisition_start
-        )
-        if pre_weight_record is None and post_weight_record is None:
-            return subject
-        acquisition_subject_details = (acquisition.get("subject_details") or {}).copy()
-        for weight_field, weight_record in (
-            ("animal_weight_prior", pre_weight_record),
-            ("animal_weight_post", post_weight_record),
-        ):
-            if weight_record is None:
-                continue
-            fetched_weight = weight_record[1]
-            existing_weight = acquisition_subject_details.get(weight_field)
-            if existing_weight is not None and Decimal(str(existing_weight)) != Decimal(str(fetched_weight)):
-                logging.warning(
-                    f"Waterlog {weight_field} ({fetched_weight}) differs from existing {weight_field} "
-                    f"({existing_weight}); retaining the existing value."
-                )
-            acquisition_subject_details[weight_field] = fetched_weight if existing_weight is None else existing_weight
-        try:
-            updated_details = AcquisitionSubjectDetails(**acquisition_subject_details)
-        except ValidationError as error:
-            if self.settings.raise_if_invalid:
-                raise
-            logging.warning(f"Unable to enrich acquisition subject weights: {error}")
-            return subject
-        acquisition["subject_details"] = updated_details.model_dump(mode="json")
-        return subject
-
-    def add_core_metadata(
-        self,
-        core_metadata: dict,
-        subject_id: str,
-        acquisition: Optional[dict] = None,
-    ) -> Dict[str, Any]:
+    def add_core_metadata(self, core_metadata: dict, subject_id: str) -> Dict[str, Any]:
         """Get all core metadata as a dictionary
 
         Parameters
@@ -885,9 +847,6 @@ class GatherMetadataJob:
         """
 
         subject = self.get_subject(subject_id=subject_id)
-        subject = self.add_subject_weights(subject, acquisition, subject_id)
-        if acquisition:
-            self._write_json_file(Acquisition.default_filename(), acquisition)
         if subject:
             core_metadata["subject"] = subject
             self._write_json_file(Subject.default_filename(), subject)
@@ -921,6 +880,15 @@ class GatherMetadataJob:
 
     def run_job(self) -> None:
         """Run job"""
+        # Phases, in order:
+        #   1. Back up the uploaded metadata files (core files and mapper inputs).
+        #   2. Get acquisition (exact match, or run mappers and merge). Files the job generates along
+        #      the way (mapper outputs, service-fetched instruments) are backed up as they are written.
+        #   3. Derive and validate acquisition_start_time and subject_id.
+        #   4. Build data_description.
+        #   5. Add core metadata: subject, procedures, instrument, processing, quality_control, model.
+        #   6. Populate acquisition (in vivo modalities only) and write acquisition.json.
+        #   7. Validate everything as a Metadata object.
         logging.info("Starting run_job")
 
         # Set the metadata_dir to output_dir if not provided
@@ -975,8 +943,23 @@ class GatherMetadataJob:
         core_metadata = self.add_core_metadata(
             core_metadata=core_metadata,
             subject_id=subject_id,
-            acquisition=acquisition,
         )
+
+        # Populate acquisition with data available at upload time but not supplied by the rig.
+        # populate_acquisition checks data_description.modalities and runs only when at least one
+        # is in vivo, per IN_VIVO_MODALITIES in aind_metadata_mapper.constants. See that module
+        # for the contract and the list of steps.
+        if acquisition:
+            acquisition = populate_acquisition(
+                acquisition=acquisition,
+                data_description=core_metadata.get("data_description"),
+                subject_id=subject_id,
+                settings=self.settings.populate_acquisition_settings,
+                metadata_service_url=self.settings.metadata_service_url,
+                raise_if_invalid=self.settings.raise_if_invalid,
+            )
+            core_metadata["acquisition"] = acquisition
+            self._write_json_file(Acquisition.default_filename(), acquisition)
 
         self.validate_and_create_metadata(core_metadata)
 

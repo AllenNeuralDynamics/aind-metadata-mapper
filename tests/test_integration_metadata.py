@@ -3,6 +3,7 @@
 Tests in this file should use run_job()
 """
 
+import copy
 import json
 import os
 import unittest
@@ -210,6 +211,8 @@ class TestIntegrationMetadata(unittest.TestCase):
             "processing.json": self._load_resource_file(V2_METADATA_DIR, "processing.json"),
             "quality_control.json": self._load_resource_file(V2_METADATA_DIR, "quality_control.json"),
         }
+        # The stored acquisition already has an ethics_review_id; drop it so populate has to fill it.
+        del v2_files["acquisition.json"]["ethics_review_id"]
 
         # Mock file existence - return True for files that exist locally
         def mock_exists(file_name):
@@ -235,13 +238,18 @@ class TestIntegrationMetadata(unittest.TestCase):
         with patch.object(self.job, "_write_json_file") as mock_write:
             # Run the job
             try:
-                with patch(
-                    "aind_metadata_mapper.gather_metadata.metadata_service_helper",
-                    return_value=[
-                        {"weight": 20.5, "weight_datetime": "2025-09-17T17:00:00Z"},
-                        {"weight": 21.5, "weight_datetime": "2025-09-17T18:45:00Z"},
-                    ],
-                ) as mock_weight_service:
+                with (
+                    patch(
+                        "aind_metadata_mapper.populate_acquisition.metadata_service_helper",
+                        return_value=[
+                            {"weight": 20.5, "weight_datetime": "2025-09-17T17:00:00Z"},
+                            {"weight": 21.5, "weight_datetime": "2025-09-17T18:45:00Z"},
+                        ],
+                    ) as mock_weight_service,
+                    patch(
+                        "aind_metadata_mapper.populate_acquisition.get_iacuc_protocol", return_value="2414"
+                    ) as mock_iacuc,
+                ):
                     self.job.run_job()
 
                 # Verify that files were "written" (mocked)
@@ -272,6 +280,10 @@ class TestIntegrationMetadata(unittest.TestCase):
                 mock_weight_service.assert_called_once_with(
                     "http://test-service.com/api/v2/dataverse/mouse_weight_records/804670"
                     "?acquisition_datetime=2025-09-17T10%3A26%3A00"
+                )
+                self.assertEqual(acquisition_data["ethics_review_id"], ["2414"])
+                mock_iacuc.assert_called_once_with(
+                    "804670", base_url="http://test-service.com/api/v2/labtracks/subject"
                 )
 
             except Exception as e:
@@ -572,6 +584,88 @@ class TestIntegrationMetadata(unittest.TestCase):
         log_calls = [call[0][0] for call in mock_log_info.call_args_list]
         self.assertTrue(any("No acquisition_start_time found in acquisition metadata" in call for call in log_calls))
 
+    @patch("aind_metadata_mapper.gather_metadata.populate_acquisition")
+    def test_run_job_populates_acquisition_after_core_metadata(self, mock_populate):
+        """Test that run_job populates the acquisition with the assembled subject, then writes and validates it"""
+        acquisition_data = self._load_resource_file(V2_METADATA_DIR, "acquisition.json")
+        populated = {**acquisition_data, "ethics_review_id": ["2414"]}
+        mock_populate.return_value = populated
+
+        with (
+            patch.object(self.job, "get_acquisition", return_value=acquisition_data),
+            patch.object(self.job, "build_data_description", return_value={"name": "test"}),
+            patch.object(
+                self.job,
+                "add_core_metadata",
+                side_effect=lambda core_metadata, subject_id: core_metadata,
+            ),
+            patch.object(self.job, "validate_and_create_metadata") as mock_validate,
+            patch.object(self.job, "_write_json_file") as mock_write,
+        ):
+            self.job.run_job()
+
+        mock_populate.assert_called_once_with(
+            acquisition=acquisition_data,
+            data_description={"name": "test"},
+            subject_id="804670",
+            settings=self.test_settings.populate_acquisition_settings,
+            metadata_service_url="http://test-service.com",
+            raise_if_invalid=False,
+        )
+        mock_write.assert_any_call("acquisition.json", populated)
+        self.assertIs(mock_validate.call_args.args[0]["acquisition"], populated)
+
+    @patch("aind_metadata_mapper.populate_acquisition.get_iacuc_protocol")
+    @patch("aind_metadata_mapper.populate_acquisition.metadata_service_helper")
+    def test_run_job_calibration_makes_no_populate_calls(self, mock_metadata_service_helper, mock_iacuc):
+        """Test that a calibration run_job makes no populate calls and leaves the acquisition unchanged"""
+        with patch("os.makedirs"):
+            test_job = GatherMetadataJob(
+                settings=JobSettings(
+                    metadata_dir="/test/metadata",
+                    output_dir="/test/output",
+                    subject_id="calibration",
+                    data_description_settings=DataDescriptionSettings(project_name="Test", modalities=[Modality.FIB]),
+                )
+            )
+        acquisition_data = {"subject_id": "calibration", "acquisition_start_time": "2025-09-17T10:26:00+00:00"}
+        expected = dict(acquisition_data)
+
+        with (
+            patch.object(test_job, "get_acquisition", return_value=acquisition_data),
+            patch.object(test_job, "build_data_description", return_value={"name": "test"}),
+            patch.object(test_job, "validate_and_create_metadata"),
+            patch.object(test_job, "_write_json_file") as mock_write,
+        ):
+            test_job.run_job()
+
+        mock_metadata_service_helper.assert_not_called()
+        mock_iacuc.assert_not_called()
+        mock_write.assert_any_call("acquisition.json", expected)
+        written_subject = next(call.args[1] for call in mock_write.call_args_list if call.args[0] == "subject.json")
+        self.assertEqual(written_subject["subject_details"]["object_type"], "Calibration object")
+
+    @patch("aind_metadata_mapper.populate_acquisition.get_iacuc_protocol")
+    @patch("aind_metadata_mapper.populate_acquisition.metadata_service_helper")
+    def test_run_job_post_mortem_modality_makes_no_populate_calls(self, mock_metadata_service_helper, mock_iacuc):
+        """Test that a SPIM-only run_job makes no populate calls and writes the acquisition unchanged"""
+        acquisition_data = self._load_resource_file(V2_METADATA_DIR, "acquisition.json")
+        expected = copy.deepcopy(acquisition_data)
+        spim_only = {"modalities": [{"name": "Selective plane illumination microscopy", "abbreviation": "SPIM"}]}
+
+        with (
+            patch.object(self.job, "get_acquisition", return_value=acquisition_data),
+            patch.object(self.job, "build_data_description", return_value=spim_only),
+            patch.object(self.job, "add_core_metadata", side_effect=lambda core_metadata, subject_id: core_metadata),
+            patch.object(self.job, "validate_and_create_metadata"),
+            patch.object(self.job, "_write_json_file") as mock_write,
+        ):
+            self.job.run_job()
+
+        mock_metadata_service_helper.assert_not_called()
+        mock_iacuc.assert_not_called()
+        mock_write.assert_any_call("acquisition.json", expected)
+
     @patch("aind_metadata_mapper.gather_metadata.GatherMetadataJob." + "_does_file_exist_in_user_defined_dir")
     @patch("aind_metadata_mapper.gather_metadata.GatherMetadataJob." + "_get_file_from_user_defined_directory")
     def test_add_core_metadata_with_model(self, mock_get_file, mock_file_exists):
@@ -623,10 +717,14 @@ class TestIntegrationMetadata(unittest.TestCase):
                 )
             )
 
-        with patch.object(test_job, "_write_json_file") as mock_write:
+        with (
+            patch.object(test_job, "_write_json_file") as mock_write,
+            patch.object(test_job, "_backup_generated_file") as mock_backup,
+        ):
             test_job.get_instrument_from_service()
 
         mock_get_instrument.assert_called_once()
+        mock_backup.assert_called_once_with("instrument_fib.json")
         mock_write.assert_called_once()
         call_kwargs = mock_write.call_args[1]
         self.assertEqual(call_kwargs["filename"], "instrument_fib.json")

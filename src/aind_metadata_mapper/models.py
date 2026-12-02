@@ -10,13 +10,23 @@ from aind_data_schema_models.organizations import Organization
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
+from aind_metadata_mapper.constants import (
+    INSTRUMENT_ENDPOINT,
+    METADATA_SERVICE_URL,
+    PROCEDURES_ENDPOINT,
+    SUBJECT_ENDPOINT,
+)
+
 
 class DataDescriptionSettings(BaseSettings):
     """Settings specific to data description metadata"""
 
-    project_name: str = Field(
-        default=...,
-        description=("Project name. Will be used to download metadata from a service."),
+    project_name: Optional[str] = Field(
+        default=None,
+        description=(
+            "Project name. Will be used to download metadata from a service. If not provided, it is "
+            "looked up by subject_id in the Dataverse mice table."
+        ),
     )
     modalities: List[Modality.ONE_OF] = Field(
         default=...,
@@ -70,6 +80,22 @@ class InstrumentSettings(BaseSettings):
     instrument_id: str = Field(
         ...,
         description="Identifier for the instrument used in data collection.",
+    )
+
+
+class PopulateAcquisitionSettings(BaseSettings):
+    """Settings for populate_acquisition, which fills optional acquisition fields with values pulled from
+    aind-metadata-service (Waterlog weights, LabTracks IACUC protocol) after the core metadata is assembled."""
+
+    enabled: bool = Field(
+        default=True,
+        description="Run populate_acquisition after assembling core metadata, filling optional acquisition fields "
+        "from aind-metadata-service.",
+    )
+    replace_existing: bool = Field(
+        default=False,
+        description="If True, populate_acquisition overwrites values already present in acquisition.json with the "
+        "service values. Default keeps existing values and warns on mismatch.",
     )
 
 
@@ -136,21 +162,26 @@ class JobSettings(BaseSettings, cli_parse_args=True, cli_ignore_unknown_args=Tru
         default=None,
         description="Settings specific to instrument metadata.",
     )
+    populate_acquisition_settings: PopulateAcquisitionSettings = Field(
+        default_factory=PopulateAcquisitionSettings,
+        description="Settings for populate_acquisition, which fills optional acquisition fields from "
+        "aind-metadata-service.",
+    )
 
     # Metadata service settings
     metadata_service_url: str = Field(
-        default="http://aind-metadata-service",
+        default=METADATA_SERVICE_URL,
         description="Metadata service URL to download metadata info.",
     )
     metadata_service_subject_endpoint: str = Field(
-        default="/api/v2/subject/",
+        default=SUBJECT_ENDPOINT,
         description="Metadata service endpoint for subject metadata.",
     )
     metadata_service_procedures_endpoint: str = Field(
-        default="/api/v2/procedures/",
+        default=PROCEDURES_ENDPOINT,
         description="Metadata service endpoint for procedures metadata.",
     )
     metadata_service_instrument_endpoint: str = Field(
-        default="/api/v2/instrument/",
+        default=INSTRUMENT_ENDPOINT,
         description="Metadata service endpoint for instrument metadata.",
     )
