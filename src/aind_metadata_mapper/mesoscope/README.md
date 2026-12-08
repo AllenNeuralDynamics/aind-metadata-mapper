@@ -26,6 +26,12 @@ Every plane requires `calculated_power_mw`, mapped to `Plane.power` or
 negative, or boolean values fail mapping; zero is valid. Legacy percent-power
 fields are ignored.
 
+Every plane requires `intended_depth`, the operator-entered depth in
+micrometers that stays constant across sessions, mapped to `Plane.depth`. The
+measured `targeted_depth` varies day to day and is not mapped. Missing, null,
+empty, malformed, nonfinite, negative, or boolean values fail mapping; zero is
+valid.
+
 Naive timestamps are interpreted in `America/Los_Angeles`, while aware timestamps
 are preserved. Acquisition bounds span the recorded stream and stimulus epochs
 without altering their individual timestamps.
