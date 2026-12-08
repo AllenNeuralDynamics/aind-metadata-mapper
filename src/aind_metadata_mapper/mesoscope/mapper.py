@@ -281,9 +281,7 @@ class MesoscopeMapper(MapperJob):
         """Build a Plane or CoupledPlane from a platform imaging plane."""
         targeted_structure = self._get_targeted_structure(plane.get("targeted_structure_id"))
         base_kwargs = dict(
-            depth=self._parse_float(
-                plane.get("targeted_depth"), f"imaging_plane_groups[{group_index}].planes[{plane_index}].targeted_depth"
-            ),
+            depth=self._get_intended_depth(plane, group_index, plane_index),
             depth_unit=SizeUnit.UM,
             power=self._get_plane_power(group, plane, group_index, plane_index),
             power_unit=PowerUnit.MW,
@@ -306,14 +304,16 @@ class MesoscopeMapper(MapperJob):
         )
 
     def _build_stream_notes(
-        self, plane_index: int, intended_depth: float, scanimage_roi_index: Any, magnification: Optional[str]
-    ) -> str:
+        self, plane_index: int, scanimage_roi_index: Any, magnification: Optional[str]
+    ) -> Optional[str]:
         """Build stream notes for plane metadata without dedicated schema fields."""
-        extras = [f"intended_depth_um={intended_depth:g}"]
+        extras = []
         if magnification not in (None, ""):
             extras.append(f"magnification={magnification}")
         if scanimage_roi_index is not None:
             extras.append(f"scanimage_roi_index={scanimage_roi_index}")
+        if not extras:
+            return None
         return f"FOV {plane_index}: " + ", ".join(extras)
 
     def _build_imaging_config(
@@ -322,7 +322,7 @@ class MesoscopeMapper(MapperJob):
         platform: dict,
         job_settings: dict,
         imaging_device_name: str,
-    ) -> tuple[ImagingConfig, str]:
+    ) -> tuple[ImagingConfig, Optional[str]]:
         """Build ImagingConfig and any stream notes."""
         dimensions = self._get_image_dimensions(tiff_header)
         translation = Translation(translation=self._get_fov_translation_mm(job_settings))
@@ -354,14 +354,9 @@ class MesoscopeMapper(MapperJob):
                         dimensions_unit=SizeUnit.PX,
                     )
                 )
-                notes.append(
-                    self._build_stream_notes(
-                        global_plane_index,
-                        self._get_intended_depth(plane, group_index, plane_index),
-                        plane.get("scanimage_roi_index"),
-                        magnification,
-                    )
-                )
+                note = self._build_stream_notes(global_plane_index, plane.get("scanimage_roi_index"), magnification)
+                if note is not None:
+                    notes.append(note)
                 global_plane_index += 1
 
         imaging_config = ImagingConfig(
@@ -375,7 +370,7 @@ class MesoscopeMapper(MapperJob):
                 )
             ),
         )
-        return imaging_config, "; ".join(notes)
+        return imaging_config, "; ".join(notes) if notes else None
 
     def _build_performance_metrics(self, epoch: dict) -> Optional[PerformanceMetrics]:
         """Build performance metrics when present."""

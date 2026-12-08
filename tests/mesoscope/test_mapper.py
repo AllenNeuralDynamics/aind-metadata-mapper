@@ -56,8 +56,7 @@ class TestMesoscopeMapper(unittest.TestCase):
         self.assertIn("Face camera assembly", stream.active_devices)
         self.assertIn("magnification=16x", stream.notes)
         self.assertIn("scanimage_roi_index=0", stream.notes)
-        self.assertIn("FOV 0: intended_depth_um=175,", stream.notes)
-        self.assertIn("FOV 1: intended_depth_um=250,", stream.notes)
+        self.assertNotIn("intended_depth", stream.notes)
 
         imaging_config = stream.configurations[0]
         self.assertEqual(imaging_config.device_name, "MESO.2")
@@ -114,7 +113,7 @@ class TestMesoscopeMapper(unittest.TestCase):
                         "targeted_structure_id": "VISam",
                         "scanimage_roi_index": 1,
                         "calculated_power_mw": 90.5,
-                        "intended_depth": 325,
+                        "intended_depth": 320,
                         "registration": {"pixel_size_um": 0.78},
                     },
                     {
@@ -122,7 +121,7 @@ class TestMesoscopeMapper(unittest.TestCase):
                         "targeted_structure_id": "VISpm",
                         "scanimage_roi_index": 1,
                         "calculated_power_mw": 91.5,
-                        "intended_depth": 400,
+                        "intended_depth": 390,
                         "registration": {"pixel_size_um": 0.78},
                     },
                 ],
@@ -139,7 +138,7 @@ class TestMesoscopeMapper(unittest.TestCase):
 
         self.assertEqual(plane_indices, [0, 1, 2, 3])
         self.assertEqual(coupled_indices, [1, 0, 3, 2])
-        self.assertEqual(depths, [175.0, 250.0, 325.0, 400.0])
+        self.assertEqual(depths, [160.0, 240.0, 320.0, 390.0])
         self.assertEqual(imaging_config.images[2].planes[0].power_ratio, 13.0)
 
     def test_transform_accepts_zero_and_string_calculated_power_mw(self) -> None:
@@ -192,19 +191,18 @@ class TestMesoscopeMapper(unittest.TestCase):
                         str(context.exception),
                     )
 
-    def test_transform_keeps_targeted_depth_as_plane_depth(self) -> None:
-        """Intended depth should not replace the measured targeted depth."""
+    def test_transform_maps_intended_depth_to_plane_depth(self) -> None:
+        """Plane depth should be the intended depth, not the measured targeted depth."""
         metadata = copy.deepcopy(self.fixture)
         group = metadata["session_metadata"]["platform"]["imaging_plane_groups"][0]
-        group["imaging_planes"][0]["intended_depth"] = "160"
+        group["imaging_planes"][0]["intended_depth"] = "165"
         group["imaging_planes"][1]["intended_depth"] = 0
 
         acquisition = self.mapper.transform(metadata)
-        stream = acquisition.data_streams[0]
+        images = acquisition.data_streams[0].configurations[0].images
 
-        self.assertEqual(stream.configurations[0].images[0].planes[0].depth, 175.0)
-        self.assertIn("FOV 0: intended_depth_um=160,", stream.notes)
-        self.assertIn("FOV 1: intended_depth_um=0,", stream.notes)
+        self.assertEqual(images[0].planes[0].depth, 165.0)
+        self.assertEqual(images[1].planes[0].depth, 0.0)
 
     def test_transform_rejects_missing_intended_depth(self) -> None:
         """Mapper should require per-plane intended depth."""
@@ -548,8 +546,8 @@ class TestMesoscopeMapper(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mapper._get_image_dimensions([])
 
-    def test_single_plane_group_maps_plane_with_intended_depth_note(self) -> None:
-        """Single-plane groups should emit Plane and a note with only intended depth."""
+    def test_single_plane_group_maps_plane_without_notes(self) -> None:
+        """Single-plane groups without magnification or ROI index should emit Plane and no notes."""
         metadata = copy.deepcopy(self.fixture)
         metadata["job_settings"].pop("magnification")
         plane = metadata["session_metadata"]["platform"]["imaging_plane_groups"][0]["imaging_planes"][0]
@@ -564,7 +562,8 @@ class TestMesoscopeMapper(unittest.TestCase):
         self.assertEqual(type(image_plane).__name__, "Plane")
         self.assertEqual(image_plane.power, 80.24)
         self.assertEqual(image_plane.power_unit, PowerUnit.MW)
-        self.assertEqual(acquisition.data_streams[0].notes, "FOV 0: intended_depth_um=175")
+        self.assertEqual(image_plane.depth, 160.0)
+        self.assertIsNone(acquisition.data_streams[0].notes)
 
     def test_empty_plane_groups_raise(self) -> None:
         """Mapper should reject empty plane group lists."""
