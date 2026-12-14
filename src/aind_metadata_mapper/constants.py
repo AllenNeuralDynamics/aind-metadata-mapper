@@ -1,10 +1,10 @@
 """Shared constants.
 
 The aind-metadata-service host and the endpoint paths used across the package, plus the list of in
-vivo modalities that gates the acquisition populate step. Each path is defined once here so that
-``JobSettings``, the fetch helpers in ``utils`` and the steps in ``populate`` agree on it. Paths
-carry a leading slash and no trailing slash. Callers join them onto a host and add the trailing slash
-themselves where needed.
+vivo modalities that gates the acquisition populate step and the protocols.io DOIs it fills. Each path
+is defined once here so that ``JobSettings``, the fetch helpers in ``utils`` and the steps in
+``populate`` agree on it. Paths carry a leading slash and no trailing slash. Callers join them onto a
+host and add the trailing slash themselves where needed.
 """
 
 from aind_data_schema_models.modalities import Modality
@@ -39,8 +39,15 @@ LABTRACKS_SUBJECT_BASE_URL = METADATA_SERVICE_URL + LABTRACKS_SUBJECT_ENDPOINT
 INTENDED_MEASUREMENTS_BASE_URL = METADATA_SERVICE_URL + INTENDED_MEASUREMENTS_ENDPOINT
 DATAVERSE_TABLES_BASE_URL = METADATA_SERVICE_URL + DATAVERSE_TABLES_ENDPOINT
 
-# Modalities acquired from a living animal. The populate step (weights, IACUC protocol) runs only
-# when data_description.modalities includes at least one of these.
+# protocols.io DOIs keyed by the ``code.name`` an acquisition's data streams or stimulus epochs report.
+# The populate step fills acquisition.protocol_id from this table. It is a stopgap until protocols are
+# tracked in a PowerApps (Dataverse) table, at which point the lookup moves to a metadata-service call.
+PROTOCOLS_BY_CODE_NAME: dict[str, str] = {
+    "Aind.Behavior.VrForaging": "dx.doi.org/10.17504/protocols.io.n2bvj3kdnlk5/v1",
+}
+
+# Modalities acquired from a living animal. The populate step (weights, IACUC protocol, protocol_id)
+# runs only when data_description.modalities includes at least one of these.
 IN_VIVO_MODALITIES: frozenset[str] = frozenset(
     modality.abbreviation
     for modality in (
