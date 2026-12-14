@@ -17,7 +17,8 @@ Contract. Every step must satisfy all of these:
 3. Touches only schema-optional fields. The rig's ``acquisition.json`` already validated, so nothing
    a step adds can be required.
 4. Fetches only through ``aind-metadata-service`` endpoints. No direct Dataverse or LabTracks table
-   access.
+   access. Exception: :func:`add_protocol_id` reads ``constants.PROTOCOLS_BY_CODE_NAME`` until
+   protocols are available from a PowerApps table through the metadata service.
 5. A failed or empty lookup is a warning, never an exception.
 6. Idempotent. Running twice produces the same result, so the same function can back-fill records
    later.
@@ -30,12 +31,14 @@ Steps run in the order listed in ``POPULATE_STEPS``:
   (metadata-service ``/api/v2/dataverse/mouse_weight_records/{subject_id}``).
 - :func:`add_ethics_review_id` fills ``ethics_review_id`` from the LabTracks protocol number
   (metadata-service ``/api/v2/labtracks/subject?subject_id=``).
+- :func:`add_protocol_id` fills ``protocol_id`` with the protocols.io DOIs listed for the
+  ``code.name`` values of the data streams and stimulus epochs (``constants.PROTOCOLS_BY_CODE_NAME``).
 """
 
 import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Set
 from urllib.parse import urlencode, urljoin
 
 from aind_data_schema.core.acquisition import AcquisitionSubjectDetails
@@ -45,6 +48,7 @@ from aind_metadata_mapper.constants import (
     IN_VIVO_MODALITIES,
     LABTRACKS_SUBJECT_ENDPOINT,
     MOUSE_WEIGHT_RECORDS_ENDPOINT,
+    PROTOCOLS_BY_CODE_NAME,
 )
 from aind_metadata_mapper.models import PopulateAcquisitionSettings
 from aind_metadata_mapper.utils import (
@@ -195,7 +199,52 @@ def add_ethics_review_id(
     return acquisition
 
 
-POPULATE_STEPS: list[Callable[..., dict]] = [add_subject_weights, add_ethics_review_id]
+def _get_software_names(acquisition: dict) -> Set[str]:
+    """Return the distinct ``code.name`` values in the acquisition's data streams and stimulus epochs.
+
+    ``DataStream.code`` is a list of Code and ``StimulusEpoch.code`` is a single Code; either may be None.
+    """
+    names = set()
+    for stream in acquisition.get("data_streams") or []:
+        for code in stream.get("code") or []:
+            names.add(code["name"])
+    for epoch in acquisition.get("stimulus_epochs") or []:
+        if epoch.get("code"):
+            names.add(epoch["code"]["name"])
+    return names
+
+
+def add_protocol_id(
+    acquisition: dict,
+    replace_existing: bool = False,
+    **_: Any,
+) -> dict:
+    """Fill ``protocol_id`` with the protocols.io DOIs listed for the acquisition's code names.
+
+    The DOIs come from ``constants.PROTOCOLS_BY_CODE_NAME``, keyed by the ``code.name`` of the data
+    streams and stimulus epochs. An acquisition whose code names have no entry is left as is. Returns
+    ``acquisition``, modified in place.
+    """
+    software_names = _get_software_names(acquisition)
+    # A set, because two software names can map to the same DOI and it should appear once.
+    protocols = set(PROTOCOLS_BY_CODE_NAME[name] for name in software_names if name in PROTOCOLS_BY_CODE_NAME)
+    # protocol_id is a list. Sorting keeps its order the same on every run; set order is not.
+    fetched = sorted(protocols)
+    if not fetched:
+        return acquisition
+    existing = acquisition.get("protocol_id")
+    if not existing or replace_existing:
+        acquisition["protocol_id"] = fetched
+        logging.info(f"Populated acquisition.protocol_id with {fetched} from the acquisition's code names.")
+    elif set(existing) != set(fetched):
+        logging.warning(
+            f"protocol_id {fetched} listed for the acquisition's code names differs from existing {existing}; "
+            "retaining the existing value."
+        )
+    return acquisition
+
+
+POPULATE_STEPS: list[Callable[..., dict]] = [add_subject_weights, add_ethics_review_id, add_protocol_id]
 
 
 def _modality_abbreviations(data_description: Optional[dict]) -> set[str]:
