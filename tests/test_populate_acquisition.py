@@ -7,13 +7,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from aind_data_schema.core.acquisition import AcquisitionSubjectDetails
+from aind_data_schema.core.acquisition import Acquisition, AcquisitionSubjectDetails
 from aind_data_schema_models.modalities import Modality
 from pydantic import ValidationError
 
 from aind_metadata_mapper.constants import IN_VIVO_MODALITIES
 from aind_metadata_mapper.models import PopulateAcquisitionSettings
-from aind_metadata_mapper.populate_acquisition import add_ethics_review_id, add_subject_weights, populate_acquisition
+from aind_metadata_mapper.populate_acquisition import (
+    add_ethics_review_id,
+    add_protocol_id,
+    add_subject_weights,
+    populate_acquisition,
+)
 
 SERVICE_URL = "http://test-service.com"
 SUBJECT_ID = "123456"
@@ -22,6 +27,12 @@ WEIGHT_RECORDS_URL = (
 )
 LABTRACKS_URL = "http://test-service.com/api/v2/labtracks/subject"
 V2_METADATA_DIR = Path(os.path.dirname(os.path.realpath(__file__))) / "resources" / "v2_metadata"
+VR_FORAGING_ACQUISITION = (
+    Path(os.path.dirname(os.path.realpath(__file__))).parent / "scripts" / "vr-foraging" / "acquisition_vrforaging.json"
+)
+VR_FORAGING_CODE_NAME = "Aind.Behavior.VrForaging"
+VR_FORAGING_PROTOCOL = "dx.doi.org/10.17504/protocols.io.n2bvj3kdnlk5/v1"
+TEST_PROTOCOLS = {VR_FORAGING_CODE_NAME: VR_FORAGING_PROTOCOL, "Other.Task": "dx.doi.org/10.17504/other/v1"}
 FIXTURE_SUBJECT_ID = "804670"
 FIXTURE_WEIGHT_RECORDS_URL = (
     "http://test-service.com/api/v2/dataverse/mouse_weight_records/804670?acquisition_datetime=2025-09-17T10%3A26%3A00"
@@ -364,6 +375,89 @@ class TestAddEthicsReviewId(unittest.TestCase):
         self.assertEqual(acquisition["ethics_review_id"], ["2414"])
 
 
+def coded_acquisition(stream_names=(), epoch_names=()) -> dict:
+    """Return a minimal acquisition whose data streams and stimulus epochs report these code names."""
+    return {
+        "data_streams": [{"code": [{"name": name}]} for name in stream_names],
+        "stimulus_epochs": [{"code": {"name": name}} for name in epoch_names],
+    }
+
+
+@patch.dict("aind_metadata_mapper.populate_acquisition.PROTOCOLS_BY_CODE_NAME", TEST_PROTOCOLS, clear=True)
+class TestAddProtocolId(unittest.TestCase):
+    """Tests add_protocol_id"""
+
+    def populate(self, acquisition, replace_existing=False):
+        """Run add_protocol_id the way populate_acquisition calls a step."""
+        return add_protocol_id(
+            acquisition=acquisition,
+            subject_id=SUBJECT_ID,
+            metadata_service_url=SERVICE_URL,
+            raise_if_invalid=False,
+            replace_existing=replace_existing,
+        )
+
+    def test_fills_from_stream_or_epoch_code(self):
+        """Test that a code name on either a data stream or a stimulus epoch fills a missing protocol_id."""
+        for acquisition in (
+            coded_acquisition(stream_names=[VR_FORAGING_CODE_NAME]),
+            coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]),
+            {**coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]), "protocol_id": None},
+            {**coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]), "protocol_id": []},
+        ):
+            with self.subTest(acquisition=acquisition):
+                self.assertIs(self.populate(acquisition), acquisition)
+                self.assertEqual(acquisition["protocol_id"], [VR_FORAGING_PROTOCOL])
+
+    def test_collects_each_matching_protocol_once(self):
+        """Test that repeated code names give one DOI, different matching names give one DOI each, sorted."""
+        acquisition = coded_acquisition(
+            stream_names=[VR_FORAGING_CODE_NAME, "Unlisted.Code"],
+            epoch_names=[VR_FORAGING_CODE_NAME, "Other.Task"],
+        )
+        self.populate(acquisition)
+        self.assertEqual(acquisition["protocol_id"], ["dx.doi.org/10.17504/other/v1", VR_FORAGING_PROTOCOL])
+
+    @patch("logging.warning")
+    def test_leaves_unmatched_or_uncoded_acquisition_unchanged(self, mock_warning):
+        """Test that no listed code name, or no code at all, changes nothing and warns about nothing."""
+        for acquisition in (
+            {},
+            {"data_streams": None, "stimulus_epochs": None},
+            {"data_streams": [{"code": None}], "stimulus_epochs": [{"code": None}]},
+            {"data_streams": [{"code": []}]},
+            coded_acquisition(stream_names=["Unlisted.Code"], epoch_names=["Unlisted.Code"]),
+        ):
+            with self.subTest(acquisition=acquisition):
+                expected = copy.deepcopy(acquisition)
+                self.assertIs(self.populate(acquisition), acquisition)
+                self.assertEqual(acquisition, expected)
+        mock_warning.assert_not_called()
+
+    @patch("logging.warning")
+    def test_keeps_matching_existing_value_without_warning(self, mock_warning):
+        """Test that an existing protocol_id equal to the listed DOIs is kept silently."""
+        acquisition = {**coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]), "protocol_id": [VR_FORAGING_PROTOCOL]}
+        self.populate(acquisition)
+        self.assertEqual(acquisition["protocol_id"], [VR_FORAGING_PROTOCOL])
+        mock_warning.assert_not_called()
+
+    def test_keeps_mismatched_existing_value_and_warns(self):
+        """Test that a different existing protocol_id is kept with a warning."""
+        acquisition = {**coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]), "protocol_id": ["team-protocol"]}
+        with self.assertLogs(level="WARNING") as captured:
+            self.populate(acquisition)
+        self.assertEqual(acquisition["protocol_id"], ["team-protocol"])
+        self.assertIn("team-protocol", captured.output[0])
+        self.assertIn(VR_FORAGING_PROTOCOL, captured.output[0])
+
+    def test_replace_existing_overwrites(self):
+        """Test that replace_existing=True overwrites a different existing protocol_id."""
+        acquisition = {**coded_acquisition(epoch_names=[VR_FORAGING_CODE_NAME]), "protocol_id": ["team-protocol"]}
+        self.populate(acquisition, replace_existing=True)
+        self.assertEqual(acquisition["protocol_id"], [VR_FORAGING_PROTOCOL])
+
+
 @patch("aind_metadata_mapper.populate_acquisition.get_iacuc_protocol", return_value="2414")
 @patch("aind_metadata_mapper.populate_acquisition.metadata_service_helper", return_value=FIXTURE_WEIGHT_RECORDS)
 class TestPopulateAcquisition(unittest.TestCase):
@@ -496,6 +590,17 @@ class TestPopulateAcquisition(unittest.TestCase):
         self.assertEqual(acquisition["subject_details"]["animal_weight_prior"], "20.5")
         self.assertEqual(acquisition["subject_details"]["animal_weight_post"], "21.5")
         self.assertEqual(acquisition["ethics_review_id"], ["2414"])
+
+    def test_vr_foraging_acquisition_gets_protocol_id(self, mock_metadata_service_helper, mock_get_iacuc_protocol):
+        """Test that the sample VR Foraging acquisition gets the VR Foraging DOI and still validates."""
+        with VR_FORAGING_ACQUISITION.open() as resource:
+            acquisition = json.load(resource)
+        self.assertFalse(acquisition.get("protocol_id"))
+
+        self.populate(acquisition, subject_id=acquisition["subject_id"])
+
+        self.assertEqual(acquisition["protocol_id"], [VR_FORAGING_PROTOCOL])
+        Acquisition.model_validate(acquisition)
 
 
 if __name__ == "__main__":
