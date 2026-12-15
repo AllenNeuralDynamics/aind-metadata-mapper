@@ -80,7 +80,7 @@ class TestMesoscopeMapper(unittest.TestCase):
         self.assertEqual(first_plane.targeted_structure.acronym, "VISp")
 
         first_transform = imaging_config.images[0].image_to_acquisition_transform
-        self.assertEqual(first_transform[0].scale, [0.00078, 0.00078])
+        self.assertEqual(first_transform[0].scale, [0.00078, 0.00078, 1.0])
         self.assertEqual(first_transform[1].translation, [0.0015, 0.0015, 0.0])
         self.assertEqual(imaging_config.images[0].dimensions.scale, [512.0, 512.0])
 
@@ -109,6 +109,13 @@ class TestMesoscopeMapper(unittest.TestCase):
 
         self.assertEqual([channel.channel_name for channel in imaging_config.channels], ["Ophys Channel"])
         self.assertEqual({image.channel_name for image in imaging_config.images}, {"Ophys Channel"})
+        self.assertTrue(imaging_config.channels[0].variable_power)
+
+    def test_transform_sets_variable_power_per_channel(self) -> None:
+        """A channel whose planes share one power should not be marked variable."""
+        imaging_config = self.mapper.transform(copy.deepcopy(self.fixture)).data_streams[0].configurations[0]
+
+        self.assertEqual([channel.variable_power for channel in imaging_config.channels], [False, False])
 
     def test_transform_rejects_malformed_channel(self) -> None:
         """Mapper should reject a plane channel that is not a non-empty string."""
@@ -224,6 +231,19 @@ class TestMesoscopeMapper(unittest.TestCase):
 
         self.assertEqual(str(acquisition.acquisition_start_time.tzinfo), "America/Los_Angeles")
         self.assertEqual(str(acquisition.stimulus_epochs[0].stimulus_start_time.tzinfo), "America/Los_Angeles")
+
+    def test_transform_assigns_pacific_timezone_when_start_is_utc(self) -> None:
+        """Naive timestamps should use America/Los_Angeles even when the session start is UTC."""
+        metadata = copy.deepcopy(self.fixture)
+        metadata["job_settings"]["session_start_time"] = "2026-02-12T21:04:36.555247Z"
+        metadata["job_settings"]["session_end_time"] = "2026-02-12T14:07:12.672057"
+        metadata["camstim_epochs"][0]["stimulus_start_time"] = "2026-02-12T13:05:03.110704"
+        metadata["camstim_epochs"][0]["stimulus_end_time"] = "2026-02-12T13:19:02.807314"
+
+        acquisition = self.mapper.transform(metadata)
+
+        self.assertEqual(str(acquisition.acquisition_end_time.tzinfo), "America/Los_Angeles")
+        self.assertEqual(str(acquisition.stimulus_epochs[0].stimulus_end_time.tzinfo), "America/Los_Angeles")
 
     def test_transform_raises_on_missing_instrument_id(self) -> None:
         """Mapper should fail without explicit job_settings.instrument_id."""
@@ -347,7 +367,7 @@ class TestMesoscopeMapper(unittest.TestCase):
         acquisition = self.mapper.transform(metadata)
 
         scale = acquisition.data_streams[0].configurations[0].images[0].image_to_acquisition_transform[0].scale
-        self.assertEqual(scale, [0.00078, 0.00078])
+        self.assertEqual(scale, [0.00078, 0.00078, 1.0])
 
     def test_run_job_writes_acquisition_mesoscope_json(self) -> None:
         """run_job should write standard acquisition output."""
@@ -569,6 +589,19 @@ class TestMesoscopeMapper(unittest.TestCase):
         )
         self.assertEqual(metrics.reward_consumed_unit, "milliliter")
         self.assertEqual(metrics.trials_total, 10)
+
+    def test_performance_metrics_keeps_zero_counts_and_output_parameters(self) -> None:
+        """Zero counts and epochs with only output parameters should still produce metrics."""
+        zeros = self.mapper._build_performance_metrics(
+            {"trials_total": 0, "trials_finished": 0, "trials_rewarded": 0, "reward_consumed_during_epoch": 0}
+        )
+        self.assertEqual(zeros.trials_total, 0)
+
+        output_only = self.mapper._build_performance_metrics(
+            {"output_parameters": {"task_parameters": {"stage_in_use": "stage-a"}}}
+        )
+        self.assertIsNotNone(output_only)
+        self.assertIsNone(self.mapper._build_performance_metrics({}))
 
     def test_code_helper_variants(self) -> None:
         """Code helper should handle multiple parameter shapes and errors."""
