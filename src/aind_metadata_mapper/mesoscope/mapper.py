@@ -90,7 +90,7 @@ class MesoscopeMapper(MapperJob):
             raise TypeError(f"{field_name} must be an ISO 8601 string or datetime.")
 
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=fallback_tz or PACIFIC_TIMEZONE)
+            parsed = parsed.replace(tzinfo=PACIFIC_TIMEZONE)
         return parsed
 
     def _parse_float(self, value: Any, field_name: str) -> float:
@@ -231,7 +231,7 @@ class MesoscopeMapper(MapperJob):
     def _get_scale_transform(self) -> Scale:
         """Return legacy pixel scale for planar images."""
         scale_mm = DEFAULT_PIXEL_SIZE_UM / 1000.0
-        return Scale(scale=[scale_mm, scale_mm])
+        return Scale(scale=[scale_mm, scale_mm, 1.0])
 
     def _get_plane_channel_name(self, plane: dict, group_index: int, plane_index: int) -> str:
         """Return the platform channel for a plane, or the default when platform.json predates it."""
@@ -370,6 +370,7 @@ class MesoscopeMapper(MapperJob):
                     notes.append(note)
                 global_plane_index += 1
 
+        channel.variable_power = len({image.planes[0].power for image in images}) > 1
         imaging_config = ImagingConfig(
             device_name=imaging_device_name,
             channels=[self._build_imaging_channel(name) for name in sorted({image.channel_name for image in images})],
@@ -391,12 +392,14 @@ class MesoscopeMapper(MapperJob):
             reward_unit = VolumeUnit.ML if float(reward_value) < 3 else VolumeUnit.UL
 
         if not any(
-            [
+            value not in (None, "")
+            for value in (
                 epoch.get("trials_total"),
                 epoch.get("trials_finished"),
                 epoch.get("trials_rewarded"),
                 reward_value,
-            ]
+                epoch.get("output_parameters"),
+            )
         ):
             return None
 
