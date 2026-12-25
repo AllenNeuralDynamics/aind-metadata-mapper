@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, tzinfo
+from datetime import datetime
 from math import isfinite
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -76,7 +76,6 @@ class MesoscopeMapper(MapperJob):
         self,
         value: Any,
         field_name: str,
-        fallback_tz: Optional[tzinfo] = None,
     ) -> datetime:
         """Parse a datetime and attach Pacific time to naive values."""
         if value is None:
@@ -90,7 +89,7 @@ class MesoscopeMapper(MapperJob):
             raise TypeError(f"{field_name} must be an ISO 8601 string or datetime.")
 
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=fallback_tz or PACIFIC_TIMEZONE)
+            parsed = parsed.replace(tzinfo=PACIFIC_TIMEZONE)
         return parsed
 
     def _parse_float(self, value: Any, field_name: str) -> float:
@@ -231,7 +230,7 @@ class MesoscopeMapper(MapperJob):
     def _get_scale_transform(self) -> Scale:
         """Return legacy pixel scale for planar images."""
         scale_mm = DEFAULT_PIXEL_SIZE_UM / 1000.0
-        return Scale(scale=[scale_mm, scale_mm])
+        return Scale(scale=[scale_mm, scale_mm, 1.0])
 
     def _get_plane_channel_name(self, plane: dict, group_index: int, plane_index: int) -> str:
         """Return the platform channel for a plane, or the default when platform.json predates it."""
@@ -245,10 +244,11 @@ class MesoscopeMapper(MapperJob):
             )
         return channel_name.strip()
 
-    def _build_imaging_channel(self, channel_name: str) -> Channel:
+    def _build_imaging_channel(self, channel_name: str, variable_power: bool) -> Channel:
         """Build a mesoscope imaging channel with the default detector and laser."""
         return Channel(
             channel_name=channel_name,
+            variable_power=variable_power,
             detector=DetectorConfig(
                 device_name=DEFAULT_DETECTOR_NAME,
                 exposure_time=DEFAULT_EXPOSURE_TIME_MS,
@@ -364,9 +364,15 @@ class MesoscopeMapper(MapperJob):
                     notes.append(note)
                 global_plane_index += 1
 
+        plane_powers: dict[str, set[float]] = {}
+        for image in images:
+            plane_powers.setdefault(image.channel_name, set()).update(p.power for p in image.planes)
         imaging_config = ImagingConfig(
             device_name=imaging_device_name,
-            channels=[self._build_imaging_channel(name) for name in sorted({image.channel_name for image in images})],
+            channels=[
+                self._build_imaging_channel(name, variable_power=len(powers) > 1)
+                for name, powers in sorted(plane_powers.items())
+            ],
             images=images,
             sampling_strategy=SamplingStrategy(
                 frame_rate=self._parse_float(
@@ -384,13 +390,15 @@ class MesoscopeMapper(MapperJob):
         if reward_value not in (None, "") and reward_unit is None:
             reward_unit = VolumeUnit.ML if float(reward_value) < 3 else VolumeUnit.UL
 
-        if not any(
-            [
+        if all(
+            value in (None, "")
+            for value in (
                 epoch.get("trials_total"),
                 epoch.get("trials_finished"),
                 epoch.get("trials_rewarded"),
                 reward_value,
-            ]
+                epoch.get("output_parameters"),
+            )
         ):
             return None
 
@@ -479,11 +487,11 @@ class MesoscopeMapper(MapperJob):
         normalized.setdefault("notes", None)
         return normalized
 
-    def _build_stimulus_epoch(self, epoch: dict, fallback_tz: tzinfo) -> StimulusEpoch:
+    def _build_stimulus_epoch(self, epoch: dict) -> StimulusEpoch:
         """Build a StimulusEpoch from extracted Camstim epoch data."""
         task_parameters = (epoch.get("output_parameters") or {}).get("task_parameters") or {}
-        stimulus_start = self._parse_datetime(epoch.get("stimulus_start_time"), "stimulus_start_time", fallback_tz)
-        stimulus_end = self._parse_datetime(epoch.get("stimulus_end_time"), "stimulus_end_time", fallback_tz)
+        stimulus_start = self._parse_datetime(epoch.get("stimulus_start_time"), "stimulus_start_time")
+        stimulus_end = self._parse_datetime(epoch.get("stimulus_end_time"), "stimulus_end_time")
         if stimulus_end < stimulus_start:
             raise ValueError("stimulus_end_time must be greater than or equal to stimulus_start_time.")
 
@@ -537,7 +545,6 @@ class MesoscopeMapper(MapperJob):
         session_end = self._parse_datetime(
             self._get_required_value(job_settings, "session_end_time", "job_settings"),
             "session_end_time",
-            session_start.tzinfo,
         )
         if session_end < session_start:
             raise ValueError("session_end_time must be greater than or equal to session_start_time.")
@@ -561,7 +568,7 @@ class MesoscopeMapper(MapperJob):
         )
 
         stimulus_epochs = [
-            self._build_stimulus_epoch(epoch, session_start.tzinfo or PACIFIC_TIMEZONE)
+            self._build_stimulus_epoch(epoch)
             for epoch in raw_metadata.get("camstim_epochs", [])
         ]
         acquisition_start, acquisition_end = self._get_acquisition_bounds(session_start, session_end, stimulus_epochs)
