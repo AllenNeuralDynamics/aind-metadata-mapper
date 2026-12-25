@@ -265,19 +265,27 @@ class MesoscopeMapper(MapperJob):
             ],
         )
 
-    def _get_plane_power(self, _group: dict, plane: dict, group_index: int, plane_index: int) -> float:
-        """Resolve per-plane calculated power in milliwatts."""
-        field_name = f"imaging_plane_groups[{group_index}].imaging_planes[{plane_index}].calculated_power_mw"
-        value = plane.get("calculated_power_mw")
+    def _parse_plane_nonnegative_float(self, plane: dict, key: str, group_index: int, plane_index: int) -> float:
+        """Parse a required finite, nonnegative numeric plane field."""
+        field_name = f"imaging_plane_groups[{group_index}].imaging_planes[{plane_index}].{key}"
+        value = plane.get(key)
         if isinstance(value, bool):
             raise ValueError(f"{field_name} must be a finite, nonnegative number.")
         try:
-            power = float(value)
+            parsed = float(value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{field_name} must be a finite, nonnegative number.") from exc
-        if not isfinite(power) or power < 0:
+        if not isfinite(parsed) or parsed < 0:
             raise ValueError(f"{field_name} must be a finite, nonnegative number.")
-        return power
+        return parsed
+
+    def _get_plane_power(self, _group: dict, plane: dict, group_index: int, plane_index: int) -> float:
+        """Resolve per-plane calculated power in milliwatts."""
+        return self._parse_plane_nonnegative_float(plane, "calculated_power_mw", group_index, plane_index)
+
+    def _get_intended_depth(self, plane: dict, group_index: int, plane_index: int) -> float:
+        """Resolve the operator-entered intended plane depth in micrometers."""
+        return self._parse_plane_nonnegative_float(plane, "intended_depth", group_index, plane_index)
 
     def _build_plane(
         self, group: dict, plane: dict, group_index: int, plane_index: int, global_index: int
@@ -285,9 +293,7 @@ class MesoscopeMapper(MapperJob):
         """Build a Plane or CoupledPlane from a platform imaging plane."""
         targeted_structure = self._get_targeted_structure(plane.get("targeted_structure_id"))
         base_kwargs = dict(
-            depth=self._parse_float(
-                plane.get("targeted_depth"), f"imaging_plane_groups[{group_index}].planes[{plane_index}].targeted_depth"
-            ),
+            depth=self._get_intended_depth(plane, group_index, plane_index),
             depth_unit=SizeUnit.UM,
             power=self._get_plane_power(group, plane, group_index, plane_index),
             power_unit=PowerUnit.MW,
